@@ -1,16 +1,36 @@
-const http=require('http'),fs=require('fs'),{execSync,spawn}=require('child_process');
-const port=process.env.PORT||3000,UUID=process.env.UUID,WS_PATH=process.env.WS_PATH||'/ws';
-if(!fs.existsSync('./xray')){execSync('curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o /tmp/x.zip && unzip -o /tmp/x.zip xray && chmod +x xray',{stdio:'inherit'});}
-const cfg={log:{loglevel:'warning'},inbounds:[{port:10086,listen:'127.0.0.1',protocol:'vless',settings:{clients:[{id:UUID}],decryption:'none'},streamSettings:{network:'ws',wsSettings:{path:WS_PATH}}}],outbounds:[{protocol:'freedom'}]};
-fs.writeFileSync('/tmp/cfg.json',JSON.stringify(cfg));
-spawn('./xray',['run','-c','/tmp/cfg.json'],{stdio:'inherit'});
+const http=require('http'),net=require('net'),dns=require('dns');
+const {WebSocketServer}=require('ws');
+const port=process.env.PORT||3000,UUID=(process.env.UUID||'').replace(/-/g,'').toLowerCase(),WS_PATH=process.env.WS_PATH||'/ws';
 const server=http.createServer(async(req,res)=>{
  if(req.url==='/exit'){try{const r=await fetch('http://ip-api.com/json/');res.end(await r.text());}catch(e){res.writeHead(502);res.end('err');}return;}
  res.end('notes-app ok\n');});
-server.on('upgrade',(req,sock,head)=>{
- if(req.url!==WS_PATH){sock.destroy();return;}
- const net=require('net');const up=net.connect(10086,'127.0.0.1',()=>{
-  let h=req.method+' '+req.url+' HTTP/1.1\r\n';for(const[k,v]of Object.entries(req.headers))h+=k+': '+v+'\r\n';h+='\r\n';
-  up.write(h);if(head&&head.length)up.write(head);sock.pipe(up);up.pipe(sock);});
- up.on('error',()=>sock.destroy());});
+const wss=new WebSocketServer({server,path:WS_PATH});
+wss.on('connection',ws=>{
+ let stage=0,target=null;
+ ws.on('message',data=>{
+  if(stage===1){if(target&&target.writable)target.write(data);return;}
+  stage=1;
+  try{
+   const buf=Buffer.from(data);
+   const id=buf.slice(1,17).toString('hex');
+   if(id!==UUID){ws.close();return;}
+   let off=17;const addonLen=buf[off];off+=1+addonLen;
+   const cmd=buf[off];off+=1;
+   const tport=buf.readUInt16BE(off);off+=2;
+   const atyp=buf[off];off+=1;let host;
+   if(atyp===1){host=[...buf.slice(off,off+4)].join('.');off+=4;}
+   else if(atyp===2){const l=buf[off];off+=1;host=buf.slice(off,off+l).toString();off+=l;}
+   else if(atyp===3){const parts=[];for(let i=0;i<8;i++)parts.push(buf.readUInt16BE(off+i*2).toString(16));host=parts.join(':');off+=16;}
+   else{ws.close();return;}
+   const payload=buf.slice(off);
+   target=net.connect(tport,host,()=>{
+    ws.send(Buffer.from([buf[0],0]));
+    if(payload.length)target.write(payload);});
+   target.on('data',d=>{if(ws.readyState===1)ws.send(d);});
+   target.on('error',()=>ws.close());
+   target.on('close',()=>ws.close());
+  }catch(e){ws.close();}
+ });
+ ws.on('close',()=>{if(target)target.destroy();});
+});
 server.listen(port,()=>console.log('listening '+port));
